@@ -146,11 +146,3 @@ Differences between the code and the paper that we **kept** (the comparison uses
 
 Two optional variants are included for reference (not used in the paper): `-b BYTES:wrapfix` (only the wrap-around bug
 fixed) and `-b BYTES:paper` (consistent with the paper).
-
----
-
-## Other baselines in `src/` (not in the paper)
-
-LadderFilter, ReliableSketch, TailoredSketch, AGC Sketch, Air Sketch, LogLog Filter, XY-Sketch and SALSA are also
-implemented (several ported from the authors' code; see the comments at the top of each file). They were used in
-earlier experiments but were not reviewed against their papers to the same standard as the methods above.

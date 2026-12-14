@@ -15,10 +15,6 @@ every baseline. It reads a pcap trace, processes every packet, and writes per-fl
 | `analysis/summarize.py`, `analysis/plot_heatmap.py` | Summary tables and the comparison heatmap |
 | `CHANGES.md` | How each baseline was implemented, where the authors' code and paper differ, and every change or bug fix we made |
 
-`src/` also contains other baselines that are not part of the paper (LadderFilter, ReliableSketch, TailoredSketch,
-AGC Sketch, Air Sketch, LogLog Filter, XY-Sketch, SALSA). They compile with the simulator but were not reviewed to the
-same standard; see `CHANGES.md`.
-
 ## Build
 
 Requirements: a C++17 compiler, [PcapPlusPlus](https://pcapplusplus.github.io/) and libpcap.
