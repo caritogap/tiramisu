@@ -1,0 +1,4 @@
+build/
+third_party/bitmatcher/BitMatcher.h
+third_party/bitmatcher/BOBHash.h
+third_party/bitmatcher/params.h

@@ -1,0 +1,219 @@
+--- BitMatcher.h (authors' ICDE 2024 release, CPU/Frequency Estimation)
++++ BitMatcher.h (2 fixes + optional modes 1-2)
+@@ -1,5 +1,21 @@
+ #ifndef _BitMatcher_H
+ #define _BitMatcher_H
++// ext/bitmatcher/variants: the authors' ICDE BitMatcher.h (ext/bitmatcher/patched, i.e. with our 2 crash fixes) plus a
++// run-time mode (constructor argument). mode 0 = the authors' code, unchanged. mode 1 = authors' code with only the
++// "Directly -1" wrap-around fixed: a slot whose count reached 0 (fingerprint kept) wrapped to all-ones at the next -1;
++// now a count-0 slot is taken by the newcomer ({fp, 1}). mode 2 = consistent with the paper (Shi et al., ICDE 2024):
++//   a. h2 = h1 XOR hash(fp) (Sec. III-A), hash(fp) = fp * 0x5bd1e995 masked to the low bits shared by all bucket
++//      indexes (largest power of 2 dividing bucket_num, so the XOR never leaves the array and stays an involution);
++//   b. "Directly -1" (Sec. III-B, Alg. 1 l. 14-15): a random table per packet, -1 on its smallest entry, and when it
++//      reaches 0 the newcomer takes it as {fp, 1} (no coin flip, no wrap-around);
++//   c. Kickout (Alg. 2 l. 16-24): an empty capable entry of the other bucket, else the smallest capable entry is taken
++//      and its item is kicked once more (maxloop 1); the item it displaces at that second level is lost;
++//   d. every overflow is handled (Alg. 1 l. 8-11): an increment on a saturated counter retries the overflow handling,
++//      and if the item moved, the increment is applied at its new place;
++//   e. no overflowed entry is deleted when a kick fails (the code deletes it in types 1-2): it stays, saturated;
++//   f. Fig. 7 has no 2-entry states, so where Fig. 9 would go from 3 to 2 entries (type 11's non-smallest overflow,
++//      the largest counter of types 4-11), the overflowed entry is kicked (Alg. 2 l. 15); type 11's smallest entry is
++//      kicked as in Alg. 2 l. 2 (the code does nothing in type 11).
+ 
+ #include <iostream>
+ #include <stdio.h>
+@@ -222,7 +238,14 @@
+ class BitMatcher
+ {
+ private:
+-	uint bucket_num, maxloop, h1, h2;	//bucket_num indicates the number of buckets in each array
++	uint bucket_num, maxloop, h1, h2;
++	int mode = 0; uint alt_mask = 0; uint64_t rng = 0x9e3779b97f4a7c15ULL;
++	inline uint alt(uint8_t f) const { return ((uint32_t) f * 0x5bd1e995u) & alt_mask; }
++	inline uint other(uint idx, uint8_t f) const { return mode == 2 ? (idx ^ alt(f)) : (idx ^ f) % bucket_num; }
++	inline uint64_t next_rand() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
++public:
++	long n_lost = 0, n_kick_fail = 0, n_wrap = 0;  // mode 2 diagnostics: items lost at the second Kickout level; kicks with no capable entry
++private:	//bucket_num indicates the number of buckets in each array
+ 	ec_bucket *bucket[2];		//two arrays
+ 	BOBHash * bobhash[2];		//Bob hash function
+ 
+@@ -234,8 +257,9 @@
+ 	BOBHash *cm_hash[CM_SKETCH_WIDTH];
+ 
+ public:
+-	BitMatcher(uint _bucket) {
+-		bucket_num = _bucket;
++	BitMatcher(uint _bucket, int _mode = 0) {
++		bucket_num = _bucket; mode = _mode;
++		alt_mask = (bucket_num & (~bucket_num + 1)) - 1;  // largest power of 2 dividing bucket_num, minus 1
+ 		for (int i = 0; i < 2; i++) {
+ 			bobhash[i] = new BOBHash(i + 1000);
+ 		}
+@@ -309,6 +333,7 @@
+ 		}
+ 		// printf("kick: origin_hash_table_idx is %d, origin_bucket_item_idx is %d, fingerprint_value is %d, count_value is %d\n", origin_hash_table_idx, origin_bucket_item_idx, fingerprint_value, count_value);
+ 		//kickout the entry_j in the bucket
++		if (mode == 2) return kick_paper(1 - origin_hash_table_idx, other(origin_bucket_item_idx, fingerprint_value), fingerprint_value, count_value, 1);
+ 		ec_bucket *origin_bucket = &bucket[origin_hash_table_idx][origin_bucket_item_idx];
+ 		uint32_t new_bucket_idx = ( origin_bucket_item_idx ^ (fingerprint_value) ) % bucket_num;
+ 		ec_bucket *dst_bucket = &bucket[1 - origin_hash_table_idx][new_bucket_idx];
+@@ -328,6 +353,28 @@
+ 		return false; // The kicking fails
+ 	}
+ 
++	// Paper Alg. 2 Kickout: put {f, c} into bucket[t][idx]: an empty capable entry, else the smallest capable entry
++	// (entries are ordered by counter size), whose item is kicked on (loops > 0) or lost. Capable: c below the all-ones
++	// value that marks overflow, as in the code. False only if no entry can hold c.
++	inline bool kick_paper(int t, uint idx, uint8_t f, uint64_t c, int loops) {
++		if (f == NULL) return true;
++		ec_bucket *d = &bucket[t][idx];
++		const uint32_t ty = get_bucket_type_id(d); const int n = get_item_num_in_bucket_type(ty);
++		for (int i = 0; i < n; i++)
++			if (get_bucket_fingerprint(d, i) == NULL && (1UL << COUNT_LEN[ty][i]) - 1 > c) {
++				set_bucket_count(d, i, c, ty); set_bucket_fingerprint(d, i, f); return true; }
++		for (int i = 0; i < n; i++)
++			if ((1UL << COUNT_LEN[ty][i]) - 1 > c) {
++				const uint8_t vf = get_bucket_fingerprint(d, i); const uint64_t vc = get_bucket_count(d, i, ty);
++				set_bucket_count(d, i, c, ty); set_bucket_fingerprint(d, i, f);
++				if (loops > 0) { if (!kick_paper(1 - t, other(idx, vf), vf, vc, loops - 1)) n_lost++; }
++				else n_lost++;
++				return true;
++			}
++		n_kick_fail++;
++		return false;
++	}
++
+ 	
+ 	inline bool solve_overflow_locally(ec_bucket* b, const int finger_idx, const uint32_t type_id, const uint32_t table_idx, const uint32_t slot_idx) { //overflow occur in entry_j in the bucket
+ 		for ( int i = finger_idx + 1; i < get_item_num_in_bucket_type(type_id); i++ ) {
+@@ -396,7 +443,7 @@
+ 					set_bucket_count(b, 0, least_count, type_id);
+ 					return false;
+ 				} else {
+-					#ifdef ENABLE_CM_SKETCH
++					#if ENABLE_CM_SKETCH
+ 					char cm_key[10];
+ 					uint new_slot_idx = slot_idx;
+ 					if (table_idx == 1) {
+@@ -425,7 +472,7 @@
+ 					if (res) {
+ 						return true;
+ 					} else {
+-						#ifdef ENABLE_CM_SKETCH
++						#if ENABLE_CM_SKETCH
+ 						char cm_key[10];
+ 						uint new_slot_idx = slot_idx;
+ 						if (table_idx == 1) {
+@@ -459,7 +506,7 @@
+ 						if (res) {
+ 							return true;
+ 						} else {
+-							#ifdef ENABLE_CM_SKETCH
++							#if ENABLE_CM_SKETCH
+ 							char cm_key[10];
+ 							uint new_slot_idx = slot_idx;
+ 							if (table_idx == 1) {
+@@ -470,6 +517,7 @@
+ 							memcpy(cm_key+sizeof(uint), &out_finger, sizeof(out_finger));
+ 							uint64_t cm_value = CM_query(cm_key, sizeof(uint)+sizeof(char));
+ 							#endif
++							if (mode == 2) { set_bucket_fingerprint(b, finger_idx, out_finger); set_bucket_count(b, finger_idx, out_count, type_id); }
+ 							return false;
+ 						}
+ 					}
+@@ -504,7 +552,7 @@
+ 					} else {
+ 						// Kick fails, we keep the value (The kick keeps)
+ 						set_bucket_fingerprint(b, finger_idx, out_finger);
+-						set_bucket_count(b, finger_idx, 0, out_count);
++						set_bucket_count(b, finger_idx, out_count, type_id);
+ 						return false;
+ 					}
+ 				}
+@@ -512,6 +560,15 @@
+ 			}
+ 			case 11:
+ 			{
++				if (mode != 2) return false;
++				// mode 2: no 2-entry state; kick the overflowed entry (Alg. 2 l. 2 for the smallest, l. 15 otherwise)
++				uint8_t out_finger = get_bucket_fingerprint(b, finger_idx);
++				uint64_t out_count = get_bucket_count(b, finger_idx, type_id);
++				set_bucket_fingerprint(b, finger_idx, NULL);
++				set_bucket_count(b, finger_idx, 0, type_id);
++				if (kick_to(table_idx, slot_idx, out_finger, out_count)) return true;
++				set_bucket_fingerprint(b, finger_idx, out_finger);
++				set_bucket_count(b, finger_idx, out_count, type_id);
+ 				return false;
+ 			}
+ 			default:
+@@ -520,10 +577,12 @@
+ 		return false;
+ 	}
+ 	
+-	inline bool plus(ec_bucket* b, const int finger_idx, const uint32_t type_id, const uint32_t table_idx, const uint32_t slot_idx) { //try to plus entry_j in the bucket, return true if no overflow happens
++	inline int plus(ec_bucket* b, const int finger_idx, const uint32_t type_id, const uint32_t table_idx, const uint32_t slot_idx) { //try to plus entry_j in the bucket, return true if no overflow happens
+ 		uint64_t original_val = get_bucket_count(b, finger_idx, type_id);
+ 		const uint64_t max_cnt_val = (1UL << COUNT_LEN[type_id][finger_idx]);
+ 		if ( 1 + original_val == max_cnt_val ) { 
++			// mode 2: every overflow is handled; 2 = the item moved, apply the increment at its new place
++			if (mode == 2 && solve_overflow_locally(b, finger_idx, type_id, table_idx, slot_idx)) return 2;
+ 			return false; // Overflow happens and we cannot solve it before
+ 		}
+ 		original_val++;
+@@ -539,6 +598,9 @@
+ 	void Insert(const char *key, const int16_t key_len = 0) {
+ 		maxloop = 1;		
+ 		GET_HASH_VALUE_SENTENCE(key);
++		if (mode == 2) hash[1] = h2 = other(h1, fp);
++		bool retried = false;
++	again:
+ 		bool flag = 0;
+ 		int empty_jj, empty_type_id;
+ 		ec_bucket* empty_bucket;
+@@ -550,7 +612,8 @@
+ 			// for (int j = 0; j < fingerprint_num; j++) {
+ 				if ( get_bucket_fingerprint(b, j) == fp ) {
+ 					// Get the correct bucket, plus it and deal with the kickout
+-					bool res = plus(b, j, type_id, i, hash[i]);
++					int res = plus(b, j, type_id, i, hash[i]);
++					if (res == 2 && !retried) { retried = true; goto again; }
+ 					return;
+ 				} else if ( !flag && get_bucket_fingerprint(b, j) == NULL) {
+ 					empty_bucket = b;
+@@ -578,15 +641,16 @@
+ 		 	CM_insert(cm_key, sizeof(hash[0])+sizeof(fp));
+ 			return;*/
+ 
+-			int i = fp & 0x1;
++			int i = (mode == 2) ? (int) (next_rand() & 1) : (fp & 0x1);
+ 			ec_bucket *b = bucket[i] + hash[i];
+ 			uint32_t type_id = get_bucket_type_id(b);
+ 			uint32_t count = get_bucket_count(b, 0, type_id);
+-			if ( count == 1 && (fp & 0x2) == ((error_num & 0x1) << 1) ) {
++			if ( (mode == 2) ? (count <= 1) : ( (count == 1 && (fp & 0x2) == ((error_num & 0x1) << 1)) || (mode == 1 && count == 0) ) ) {
+ 				// Random replace
+ 				set_bucket_fingerprint(b, 0, fp);
+ 				set_bucket_count(b, 0, 1, type_id);
+ 			} else {
++				 if (count == 0) n_wrap++;  // diagnostic: the -1 wraps a count-0 slot to all-ones (mode 0 only)
+ 				 set_bucket_count(b, 0, count - 1, type_id);
+ 			}
+ 		}
+@@ -611,6 +675,7 @@
+ 	
+ 	double Query(const char *key, const int16_t key_len = 0) {
+ 		GET_HASH_VALUE_SENTENCE(key);
++		if (mode == 2) hash[1] = h2 = other(h1, fp);
+ 
+ 		bool flag=0;
+ 		uint64_t min_value = UINT64_MAX; uint64_t table_min[2];
+@@ -638,7 +703,7 @@
+ 		if (flag) { return 0; } 
+ 		else {
+ 			return min_value;
+-			#ifdef ENABLE_CM_SKETCH
++			#if ENABLE_CM_SKETCH
+ 			char cm_key[10];
+ 			memset(cm_key, 0, sizeof(char) * 10);
+ 			memcpy(cm_key, &hash[0], sizeof(hash[0]));
